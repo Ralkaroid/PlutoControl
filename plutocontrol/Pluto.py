@@ -32,6 +32,15 @@ MSP_SET_POS = 216
 MSP_SET_COMMAND = 217
 MSP_SET_1WIRE = 243
 MSP_VARIO = 122  # Example MSP command for vario (check your drone's documentation for the correct value)
+MSPII_API_VERSION = 6          # 6-char ASCII version string, e.g. "1.8.11"
+MSP_SET_USER_MOTOR = 223
+MSP_SET_USER_MOTOR_DIR = 224
+MSP_SET_USER_MOTOR_SIGNED = 225
+
+USER_MOTOR_MIN_API = "1.8.11"
+
+USER_MOTOR_CW = 0
+USER_MOTOR_CCW = 1
 RETRY_COUNT = 3
 
 class Pluto:
@@ -85,6 +94,8 @@ class Pluto:
         # Developer Mode (Serial Debug)
         self.dev_mode_enabled = False
         self.debug_buffer = bytearray()
+        self.user_motor_keepalive = True
+        self._user_motor_repeat = [None, None]   # per motor: (cmd, payload)
 
 
 
@@ -323,6 +334,110 @@ class Pluto:
         else:
             print("Invalid motor index. Must be between 0 and 3.")
 
+    def _send_msp_bytes(self, cmd: int, payload: bytes) -> None:
+        """Send one MSP frame with a raw byte payload."""
+        size = len(payload)
+        frame = MSP_HEADER_IN + f"{size:02x}" + f"{cmd:02x}"
+        checksum = size ^ cmd
+        for b in payload:
+            frame += f"{b:02x}"
+            checksum ^= b
+        self.send_request_msp(frame + f"{checksum & 0xFF:02x}")
+
+    def set_user_motor(self, motor: int, pwm: int) -> None:
+        """motor: 0 = M1, 1 = M2 | pwm: 1000 (stopped) to 2000 (full)."""
+        if motor not in (0, 1):
+            print("Invalid user motor. Must be 0 (M1) or 1 (M2).")
+            return
+        pwm = int(pwm)
+        if pwm < 1000:
+            print(f"Invalid pwm {pwm}: this call takes 1000-2000 (unsigned). "
+                  f"For reverse, use set_user_motor_signed(motor, -1000..1000).")
+            return
+        pwm = min(2000, pwm)
+        payload = bytes([motor & 0xFF, pwm & 0xFF, (pwm >> 8) & 0xFF])
+        with self._lock:
+            self._user_motor_repeat[motor] = (MSP_SET_USER_MOTOR, payload)
+        self._send_msp_bytes(MSP_SET_USER_MOTOR, payload)
+
+    def set_user_motor_signed(self, motor: int, speed: int) -> None:
+        """
+        Signed speed. Sign = direction, magnitude = duty.
+
+            +1000 = full forward (CW), 0 = stopped, -1000 = full reverse (CCW)
+
+        Sign changes are handled by the firmware (brake, then flip).
+
+        Args:
+            motor (int): 0 = M1, 1 = M2.
+            speed (int): -1000 to +1000.
+        """
+        if motor not in (0, 1):
+            print("Invalid user motor. Must be 0 (M1) or 1 (M2).")
+            return
+        speed = max(-1000, min(1000, int(speed)))
+        payload = bytes([motor & 0xFF, speed & 0xFF, (speed >> 8) & 0xFF])
+        with self._lock:
+            self._user_motor_repeat[motor] = (MSP_SET_USER_MOTOR_SIGNED, payload)
+        self._send_msp_bytes(MSP_SET_USER_MOTOR_SIGNED, payload)
+
+    def set_user_motor_dir(self, motor: int, direction: int) -> None:
+        """motor: 0 = M1, 1 = M2 | direction: USER_MOTOR_CW / USER_MOTOR_CCW.
+        Refused by firmware while the motor is driven - brake first."""
+        if motor not in (0, 1):
+            print("Invalid user motor. Must be 0 (M1) or 1 (M2).")
+            return
+        self._send_msp_bytes(
+            MSP_SET_USER_MOTOR_DIR,
+            bytes([motor & 0xFF, 1 if direction else 0]),
+        )
+
+    def reverse_user_motor(self, motor: int, direction: int, pwm: int,
+                           brake_time: float = 0.25) -> None:
+        """Brake, flip direction, spin back up (manual, unsigned path)."""
+        self.set_user_motor(motor, 1000)
+        time.sleep(brake_time)
+        self.set_user_motor_dir(motor, direction)
+        self.set_user_motor(motor, pwm)
+
+    def drive(self, left: int, right: int) -> None:
+        """
+        Differential drive with signed speeds.
+
+            drive( 700,  700)   -> forward
+            drive(-700, -700)   -> backward
+            drive( 700, -700)   -> spin right in place
+            drive(   0,    0)   -> stop
+        """
+        self.set_user_motor_signed(0, left)
+        self.set_user_motor_signed(1, right)
+
+    def stop_user_motors(self) -> None:
+        """Stop both user motors and cancel the keepalive repeats."""
+        for motor in (0, 1):
+            self.set_user_motor_signed(motor, 0)
+        with self._lock:
+            self._user_motor_repeat = [None, None]
+
+    def check_user_motor_support(self) -> bool:
+        """Read the firmware API version and report user-motor support."""
+        self.send_request_msp(self.create_packet_msp(MSPII_API_VERSION, []))
+        time.sleep(0.1)
+        try:
+            data = self.client.recv(4096)
+        except Exception as exc:
+            print(f"Could not read API version: {exc}")
+            return False
+
+        for i in range(len(data) - 9):
+            if (data[i:i + 3] == b"$M>" and data[i + 3] == 6
+                    and data[i + 4] == MSPII_API_VERSION):
+                version = data[i + 5:i + 11].decode("ascii", "replace")
+                print(f"Firmware API version: {version}")
+                return version >= USER_MOTOR_MIN_API
+        print("No API version reply -- cannot confirm user-motor support.")
+        return False
+
     def trim(self, roll: int, pitch: int) -> None:
         """
         Set ACC Trim values.
@@ -419,6 +534,12 @@ class Pluto:
             if cmd_to_send != self.NONE_COMMAND:
                 self.send_request_msp_set_command(cmd_to_send)
 
+            if self.user_motor_keepalive:
+                with self._lock:
+                    repeats = list(self._user_motor_repeat)
+                for item in repeats:
+                    if item is not None:
+                        self._send_msp_bytes(item[0], item[1])
             time.sleep(0.022)  # ~45Hz update rate
 
     def get_height(self) -> float:
