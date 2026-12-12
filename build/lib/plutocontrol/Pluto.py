@@ -419,6 +419,20 @@ class Pluto:
         with self._lock:
             self._user_motor_repeat = [None, None]
 
+    def bot_forward(self) -> None:
+        """Drive both user motors forward at 500 PWM."""
+        self.drive(500, 500)
+        time.sleep(0.25)
+        self.stop_user_motors()
+
+    def bot_backward(self) -> None:
+            """Drive both user motors backward at 500 PWM."""
+            self.drive(-500, -500)
+            time.sleep(0.25)
+            self.stop_user_motors()
+
+
+
     def check_user_motor_support(self) -> bool:
         """Read the firmware API version and report user-motor support."""
         self.send_request_msp(self.create_packet_msp(MSPII_API_VERSION, []))
